@@ -1,1 +1,1579 @@
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local VirtualUser = game:GetService("VirtualUser")
 
+if not RunService:IsClient() then
+    return
+end
+
+local player = Players.LocalPlayer
+while not player do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    player = Players.LocalPlayer
+end
+
+
+local uiInstanceNew = Instance.new
+
+local GUI_NAME = "SkoblikoWinterGUI"
+local WINDOW_WIDTH = 340
+local WINDOW_HEIGHT = 416
+local COLLAPSED_HEIGHT = 58
+local UI_SCALE = 0.90 -- single compact vertical window; fits the viewport automatically
+
+-- NIGHTFALL: native controls only, without a statistics panel.
+local MOTION_SETTINGS = {
+    FoldDuration = 0.32, -- responsive native crop, sine ease-in/out
+    DragResponse = 32,   -- light ~31ms follow, not a long trailing drag
+}
+local BAG_LIMIT_DEFAULT = 40 -- standard MM2 coin bag
+local BAG_LIMIT_ELITE = 50 -- ELITE gamepass bag (+10 coins)
+local ELITE_GAMEPASS_ID = 429957 -- MM2 "Elite" gamepass
+local MAX_FARM_DISTANCE = 180
+-- Executor touch spoof: lets the character stay deep under the map while the
+-- coin hitbox is still triggered remotely.
+local fireTouch = (typeof(firetouchinterest) == "function" and firetouchinterest)
+    or (typeof(firetouchtransmitter) == "function" and firetouchtransmitter)
+    or nil
+-- Stay deep under the map when touch spoofing works, gentle offset otherwise.
+-- (user confirmed: no anti-cheat kick on this version)
+local FLY_BELOW_OFFSET = fireTouch and 2.8 or 0.75
+-- Original camera occlusion mode, restored when farming stops.
+local originalOcclusionMode = player.DevCameraOcclusionMode
+
+-- Dark charcoal / purple neon / white theme matching reference layout.
+local Theme = {
+    Navy=Color3.fromRGB(20,20,28), NavySoft=Color3.fromRGB(15,15,22),
+    Card=Color3.fromRGB(34,34,46), CardHover=Color3.fromRGB(48,48,64),
+    White=Color3.fromRGB(245,245,255), Muted=Color3.fromRGB(175,175,195),
+    Dim=Color3.fromRGB(125,125,150), Line=Color3.fromRGB(48,48,66),
+    OrangeNeon=Color3.fromRGB(130,110,255), OrangeBright=Color3.fromRGB(160,140,255),
+    OrangeSoft=Color3.fromRGB(120,72,198), Gold=Color3.fromRGB(185,160,255),
+    Green=Color3.fromRGB(120,225,220), Red=Color3.fromRGB(241,105,116),
+    Cyan=Color3.fromRGB(150,130,255), Coral=Color3.fromRGB(241,105,116),
+    Aqua=Color3.fromRGB(130,110,255), Blue=Color3.fromRGB(120,72,198),
+}
+
+local function create(className, properties, parent)
+    local object = uiInstanceNew(className)
+    for property, value in pairs(properties or {}) do
+        object[property] = value
+    end
+    object.Parent = parent
+    return object
+end
+
+local function addCorner(parent, radius)
+    return create("UICorner", { CornerRadius = UDim.new(0, radius) }, parent)
+end
+
+local function addStroke(parent, color, thickness, transparency)
+    return create("UIStroke", {
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+        Color = color,
+        Thickness = thickness or 1,
+        Transparency = transparency or 0,
+    }, parent)
+end
+
+local activeTweens = setmetatable({}, { __mode = "k" })
+local function smoothTween(object, duration, goals, style, direction)
+    if activeTweens[object] then
+        activeTweens[object]:Cancel()
+    end
+    local animation = TweenService:Create(
+        object,
+        TweenInfo.new(
+            duration or 0.28,
+            style or Enum.EasingStyle.Sine,
+            direction or Enum.EasingDirection.Out
+        ),
+        goals
+    )
+    activeTweens[object] = animation
+    animation.Completed:Once(function()
+        if activeTweens[object] == animation then
+            activeTweens[object] = nil
+        end
+    end)
+    animation:Play()
+    return animation
+end
+
+local guiParent = player:WaitForChild("PlayerGui")
+-- Replace any edition on rerun; destroying it also invokes its cleanup.
+for _, previousName in ipairs({ GUI_NAME, "SkoblikoHalloweenGUI", "SkoblikoSummerNeonGUI" }) do
+    local previous = guiParent:FindFirstChild(previousName)
+    if previous then
+        previous:Destroy()
+    end
+end
+
+local state = {
+    alive = true,
+    closing = false,
+    minimized = false,
+    autofarm = false,
+    farmSpeed = 25,
+    farmed = 0,
+    dieOnFullBag = false,
+    protection = false,
+    farmPaused = false,
+    pauseReason = "",
+    bagCount = 0,
+    bagLimit = BAG_LIMIT_DEFAULT,
+    bagFound = false,
+    sessionStarted = os.clock(),
+}
+
+local connections = {}
+local farmConnection
+local cameraConnection
+local characterDeathConnection
+local cleaned = false
+local cleanupRadar = function() end -- assigned when the registry is created
+local collisionCache = {}
+
+local function connect(signal, callback)
+    local connection = signal:Connect(callback)
+    table.insert(connections, connection)
+    return connection
+end
+
+local function restoreCharacter()
+    -- Camera noclip off: restore the original camera occlusion mode.
+    pcall(function()
+        player.DevCameraOcclusionMode = originalOcclusionMode
+    end)
+
+    local character = player.Character
+    if not character then return end
+
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if humanoid then
+        humanoid.PlatformStand = false
+        humanoid.AutoRotate = true
+    end
+
+    for part, oldCanCollide in pairs(collisionCache) do
+        if part and part.Parent then
+            part.CanCollide = oldCanCollide
+        end
+    end
+    table.clear(collisionCache)
+end
+
+local function cleanup()
+    if cleaned then return end
+    cleaned = true
+    cleanupRadar()
+    state.alive = false
+    state.autofarm = false
+    restoreCharacter()
+
+    if characterDeathConnection then characterDeathConnection:Disconnect(); characterDeathConnection = nil end
+    if cameraConnection then
+        cameraConnection:Disconnect()
+        cameraConnection = nil
+    end
+    if farmConnection then
+        farmConnection:Disconnect()
+        farmConnection = nil
+    end
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    table.clear(connections)
+end
+
+-- Autofarm: accept live pickups, not invisible pre-spawn or leftover hitboxes.
+local coinBlacklist = {}
+local coinTouchFails = setmetatable({}, { __mode = "k" })
+local deadCoins = setmetatable({}, { __mode = "k" })
+local coinPresence = setmetatable({}, { __mode = "k" })
+local roundRetiredCoins = setmetatable({}, { __mode = "k" })
+local currentTarget
+local retargetAccumulator = 0
+local farmIdle = false
+local roundEnded = false
+
+-- Only explicit currency containers/names are eligible. Generic "Server"
+-- parts, clustered map decorations and arbitrary small parts are not pickups.
+local PICKUP_CONTAINERS = {
+    coincontainer = true, candycontainer = true, tokencontainer = true,
+    eggcontainer = true, giftcontainer = true, beachballcontainer = true,
+}
+local PICKUP_NAMES = {
+    coin = true, candy = true, token = true, egg = true,
+    snow = true, gift = true, present = true, beachball = true,
+    shell = true, star = true, gem = true,
+}
+local coinSet = {}
+local trackedContainers = {}
+local lastRadarSweep = -math.huge
+local registryVersion = 0
+
+local function isPickupContainer(container)
+    return (container:IsA("Folder") or container:IsA("Model"))
+        and PICKUP_CONTAINERS[string.lower(container.Name)] == true
+        and container:IsDescendantOf(workspace)
+end
+
+local function isCoinPart(coin)
+    if not coin:IsA("BasePart") then return false end
+    -- Live Halloween pickup: Coin_Server with CoinID="Candy" and a CoinVisual child.
+    local coinID=coin:GetAttribute("CoinID")
+    if type(coinID)=="string" and PICKUP_NAMES[string.lower(coinID)] then return true end
+    local name = string.lower(coin.Name)
+    local currency = string.match(name, "^(%a+)_server$") or name
+    return PICKUP_NAMES[currency] == true
+end
+
+local function isVisiblePart(part)
+    return part.Transparency < 0.99 and part.LocalTransparencyModifier < 0.99
+end
+
+local function hasPickupVisual(coin)
+    if isVisiblePart(coin) then return true end
+    -- An invisible hitbox may carry visible client-side geometry. A
+    -- TouchTransmitter, attachment or empty mesh alone is not a visible coin.
+    for _, child in ipairs(coin:GetDescendants()) do
+        if child:IsA("BasePart") and isVisiblePart(child) then
+            return true
+        end
+    end
+    return false
+end
+
+local function isCoinAvailable(coin)
+    if not coin or not coinSet[coin] or not isCoinPart(coin)
+        or not coin:IsDescendantOf(workspace)
+        or not coin.Parent or not trackedContainers[coin.Parent]
+        or not isPickupContainer(coin.Parent) then
+        return false
+    end
+    -- Collected hitboxes can remain touchable after their candy has disappeared.
+    local visual=coin:FindFirstChild("CoinVisual")
+    local collected=coin:GetAttribute("Collected")==true
+        or (visual and visual:GetAttribute("Collected")==true)
+    local present = not collected and coin.CanTouch and hasPickupVisual(coin)
+    local previousPresence = coinPresence[coin]
+    coinPresence[coin] = present
+    if not present then return false end
+    if previousPresence == false then
+        -- A genuinely hidden/disabled pickup became live again (pooled instance).
+        deadCoins[coin] = nil
+        coinTouchFails[coin] = nil
+        coinBlacklist[coin] = nil
+        roundRetiredCoins[coin] = nil
+    end
+    return not deadCoins[coin] and not roundRetiredCoins[coin]
+end
+
+local function registerCoin(coin)
+    if isCoinPart(coin) and not coinSet[coin] then
+        coinSet[coin] = true
+        registryVersion += 1
+    end
+end
+
+local function unregisterCoin(coin)
+    if coinSet[coin] then registryVersion += 1 end
+    coinSet[coin] = nil
+    coinBlacklist[coin] = nil
+    coinTouchFails[coin] = nil
+    deadCoins[coin] = nil
+    coinPresence[coin] = nil
+    roundRetiredCoins[coin] = nil
+    if currentTarget == coin then currentTarget = nil end
+end
+
+local function unwatchContainer(container)
+    local entry = trackedContainers[container]
+    if not entry then return end
+    trackedContainers[container] = nil
+    for _, connection in ipairs(entry) do connection:Disconnect() end
+    for coin in pairs(coinSet) do
+        if coin.Parent == container or not coin:IsDescendantOf(workspace) then
+            unregisterCoin(coin)
+        end
+    end
+    registryVersion += 1
+end
+
+local function watchContainer(container)
+    if trackedContainers[container] or not isPickupContainer(container) then return end
+    local entry = {}
+    trackedContainers[container] = entry
+    table.insert(entry, container.ChildAdded:Connect(registerCoin))
+    table.insert(entry, container.ChildRemoved:Connect(unregisterCoin))
+    table.insert(entry, container.AncestryChanged:Connect(function()
+        if not container:IsDescendantOf(workspace) then unwatchContainer(container) end
+    end))
+    for _, coin in ipairs(container:GetChildren()) do registerCoin(coin) end
+    registryVersion += 1
+end
+
+cleanupRadar = function()
+    for container in pairs(trackedContainers) do unwatchContainer(container) end
+    table.clear(coinSet)
+    table.clear(coinBlacklist)
+    table.clear(coinPresence)
+    table.clear(coinTouchFails)
+    table.clear(deadCoins)
+    table.clear(roundRetiredCoins)
+    currentTarget = nil
+end
+
+local function radarSweep(force)
+    if not force and os.clock() - lastRadarSweep < 3 then return end
+    lastRadarSweep = os.clock()
+    for container in pairs(trackedContainers) do
+        if not isPickupContainer(container) then unwatchContainer(container) end
+    end
+    for coin in pairs(coinSet) do
+        if not coin:IsDescendantOf(workspace) or not trackedContainers[coin.Parent] then
+            unregisterCoin(coin)
+        end
+    end
+    -- Initial/throttled discovery handles nested maps. Event hooks handle spawns.
+    for _, object in ipairs(workspace:GetDescendants()) do
+        if isPickupContainer(object) then watchContainer(object) end
+    end
+end
+
+connect(workspace.DescendantAdded, function(object)
+    if isPickupContainer(object) then watchContainer(object) end
+end)
+radarSweep(true)
+
+-- Cluster-aware pick: prefer close coins sitting in dense groups, so the
+-- route sweeps whole clusters instead of zigzagging across the map.
+local CLUSTER_RADIUS = 24
+local CLUSTER_BONUS = 7
+
+-- Perf: the picker briefly reuses its last result (no full rescan every
+-- frame while idle), caches part positions once per scan instead of touching
+-- the .Position property O(n^2) times, and prunes candidates that cannot
+-- mathematically beat the current best. Selection results are identical.
+local lastPickTime = -math.huge
+local lastPickCoin = nil
+local lastPickScore = math.huge
+local lastPickHadResult = false
+local lastPickVersion = -1
+
+local function findClosestItem(rootPart)
+    local now = os.clock()
+
+    if now - lastPickTime < 0.15 and lastPickVersion == registryVersion then
+        if not lastPickHadResult then
+            return nil, math.huge, math.huge
+        end
+        local cached = lastPickCoin
+        if isCoinAvailable(cached) and not coinBlacklist[cached]
+            and (cached.Position - rootPart.Position).Magnitude <= MAX_FARM_DISTANCE then
+            return cached, (cached.Position - rootPart.Position).Magnitude, lastPickScore
+        end
+    end
+    lastPickTime = now
+
+    for coin, timestamp in pairs(coinBlacklist) do
+        if not coin.Parent or now - timestamp > 1.5 then
+            coinBlacklist[coin] = nil
+        end
+    end
+
+    radarSweep(false)
+
+    local candidates = {}
+    for coin in pairs(coinSet) do
+        if isCoinAvailable(coin) and not coinBlacklist[coin]
+            and (coin.Position - rootPart.Position).Magnitude <= MAX_FARM_DISTANCE then
+            table.insert(candidates, coin)
+        end
+    end
+
+    local count = #candidates
+    local rootPosition = rootPart.Position
+    local positions = table.create(count)
+    local distances = table.create(count)
+    local order = table.create(count)
+    for index = 1, count do
+        local position = candidates[index].Position
+        positions[index] = position
+        distances[index] = (position - rootPosition).Magnitude
+        order[index] = index
+    end
+    table.sort(order, function(a, b)
+        return distances[a] < distances[b]
+    end)
+
+    local best, bestDistance, bestScore = nil, math.huge, math.huge
+    local maxBonus = 6 * CLUSTER_BONUS
+    for _, index in ipairs(order) do
+        local distance = distances[index]
+        if distance - maxBonus >= bestScore then
+            break -- Even a max cluster bonus cannot beat the current best.
+        end
+        local position = positions[index]
+        local neighbors = 0
+        for otherIndex = 1, count do
+            if otherIndex ~= index and (positions[otherIndex] - position).Magnitude <= CLUSTER_RADIUS then
+                neighbors += 1
+                if neighbors >= 6 then
+                    break -- The cluster bonus is capped at 6 neighbours.
+                end
+            end
+        end
+        local score = distance - neighbors * CLUSTER_BONUS
+        if score < bestScore then
+            best = candidates[index]
+            bestDistance = distance
+            bestScore = score
+        end
+    end
+
+    lastPickVersion = registryVersion
+    lastPickCoin = best
+    lastPickScore = bestScore
+    lastPickHadResult = best ~= nil
+
+    return best, bestDistance, bestScore
+end
+
+local function isRoundOver()
+    -- The end-of-round scoreboard (Scoreboard / Scoreboard_Phone) becomes
+    -- visible when the round finishes; farming must pause immediately.
+    for _, guiName in ipairs({ "Scoreboard", "Scoreboard_Phone" }) do
+        local scoreboard = guiParent:FindFirstChild(guiName)
+        if scoreboard and scoreboard:IsA("ScreenGui") and scoreboard.Enabled then
+            for _, modeFrame in ipairs(scoreboard:GetChildren()) do
+                if modeFrame:IsA("GuiObject") and modeFrame.Visible then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+farmConnection = RunService.Heartbeat:Connect(function(deltaTime)
+    if not state.alive then return end
+
+    if not state.autofarm then
+        state.farmPaused = false
+        state.pauseReason = ""
+        return
+    end
+
+    local character = player.Character
+    if not character then
+        state.farmPaused = true
+        state.pauseReason = "RESPAWN"
+        return
+    end
+
+    local rootPart = character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    if not rootPart or not humanoid or humanoid.Health <= 0 then
+        state.farmPaused = true
+        state.pauseReason = "RESPAWN"
+        return
+    end
+
+    -- Round finished: stop moving and stop counting until the next round.
+    if isRoundOver() then
+        if not roundEnded then
+            roundEnded = true
+            radarSweep(true)
+            for coin in pairs(coinSet) do roundRetiredCoins[coin] = true end
+            registryVersion += 1
+        end
+        -- Observe disabled/hidden pooled pickups while the scoreboard is up.
+        for coin in pairs(coinSet) do isCoinAvailable(coin) end
+        currentTarget = nil
+        state.farmPaused = true
+        state.pauseReason = "ROUND END"
+        restoreCharacter()
+        rootPart.AssemblyLinearVelocity = Vector3.zero
+        rootPart.AssemblyAngularVelocity = Vector3.zero
+        return
+    end
+
+    roundEnded = false
+
+    -- Revalidate the live target every frame, not just its Parent reference.
+    if not isCoinAvailable(currentTarget) or coinBlacklist[currentTarget] then
+        local candidate, candidateDistance = findClosestItem(rootPart)
+
+        if candidate and candidateDistance <= MAX_FARM_DISTANCE then
+            currentTarget = candidate
+            state.farmPaused = false
+            state.pauseReason = ""
+        else
+            currentTarget = nil
+            state.farmPaused = true
+            state.pauseReason = candidate and "TOO FAR" or "WAITING"
+        end
+    end
+
+    -- Mid-flight retarget: if a clearly better coin appeared (fresh spawn or
+    -- a dense cluster nearby), switch to it instead of finishing a bad route.
+    retargetAccumulator += deltaTime
+    if currentTarget and retargetAccumulator >= 0.5 then
+        retargetAccumulator = 0
+        local candidate, candidateDistance, candidateScore = findClosestItem(rootPart)
+        if candidate and candidate ~= currentTarget and candidateDistance <= MAX_FARM_DISTANCE then
+            local currentDistance = (currentTarget.Position - rootPart.Position).Magnitude
+            -- Hysteresis: never abandon a coin we are about to grab -
+            -- that caused the annoying last-moment turn-aways.
+            if currentDistance > 15 and candidateScore + 12 < currentDistance then
+                currentTarget = candidate
+            end
+        end
+    end
+
+    local target = currentTarget
+    if not isCoinAvailable(target) then
+        currentTarget = nil
+        state.farmPaused = true
+        state.pauseReason = "WAITING"
+        -- Nothing to farm on the map: switch off temporarily. Restore the
+        -- character ONCE and give control back to the player instead of
+        -- freezing them every frame; farming resumes by itself as soon as
+        -- the radar sees new pickups.
+        if not farmIdle then
+            farmIdle = true
+            restoreCharacter()
+            rootPart.AssemblyLinearVelocity = Vector3.zero
+            rootPart.AssemblyAngularVelocity = Vector3.zero
+        end
+        return
+    end
+    farmIdle = false
+
+    local targetPosition = target.Position - Vector3.new(0, FLY_BELOW_OFFSET, 0)
+    local offset = targetPosition - rootPart.Position
+    local distance = offset.Magnitude
+
+    if distance > MAX_FARM_DISTANCE then
+        currentTarget = nil
+        state.farmPaused = true
+        state.pauseReason = "TOO FAR"
+        restoreCharacter()
+        rootPart.AssemblyLinearVelocity = Vector3.zero
+        rootPart.AssemblyAngularVelocity = Vector3.zero
+        return
+    end
+
+    state.farmPaused = false
+    state.pauseReason = ""
+
+    -- Camera noclip: the map between the camera and the character becomes
+    -- see-through, so everything can be watched from above while farming.
+    if player.DevCameraOcclusionMode ~= Enum.DevCameraOcclusionMode.Invisicam then
+        pcall(function()
+            player.DevCameraOcclusionMode = Enum.DevCameraOcclusionMode.Invisicam
+        end)
+    end
+
+    -- Original working noclip behavior, only while a nearby target exists.
+    for _, part in ipairs(character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            if collisionCache[part] == nil then
+                collisionCache[part] = part.CanCollide
+            end
+            part.CanCollide = false
+        end
+    end
+
+    humanoid.PlatformStand = true
+    rootPart.AssemblyLinearVelocity = Vector3.zero
+    rootPart.AssemblyAngularVelocity = Vector3.zero
+
+    if distance <= 0.45 then
+        -- Reach the coin hitbox from under the map.
+        if fireTouch then
+            pcall(fireTouch, rootPart, target, 0)
+            pcall(fireTouch, rootPart, target, 1)
+        end
+        coinBlacklist[target] = os.clock()
+        -- A real coin disappears right after a touch. One that survives
+        -- several touch rounds is a dead hitbox - retire it for good.
+        -- Never count failures while the bag is full: nothing can be
+        -- collected then and every coin would get wrongly retired.
+        local bagFull = state.bagFound and state.bagLimit > 0
+            and state.bagCount >= state.bagLimit
+        if not bagFull then
+            coinTouchFails[target] = (coinTouchFails[target] or 0) + 1
+            if coinTouchFails[target] >= 3 then
+                deadCoins[target] = true
+            end
+        end
+        currentTarget = nil
+        return
+    end
+
+    if distance <= 0.001 then return end
+
+    local safeDelta = math.min(deltaTime, 1 / 30)
+    local step = math.min(state.farmSpeed * safeDelta, math.max(distance - 0.1, 0))
+    local nextPosition = rootPart.Position + offset.Unit * step
+
+    -- Static horizontal pose: the body always stays perfectly flat.
+    -- Only the yaw (horizontal heading) follows the coin, so there is no
+    -- rocking/tilting when approaching a coin from above or below.
+    local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+    if flatOffset.Magnitude > 0.05 then
+        rootPart.CFrame = CFrame.lookAt(nextPosition, nextPosition + flatOffset.Unit) * CFrame.Angles(-math.pi / 2, 0, 0)
+    else
+        rootPart.CFrame = rootPart.CFrame.Rotation + nextPosition
+    end
+end)
+
+-- ================= ANTI FLING / ANTI VOID =================
+-- Protection from exploiters: abnormal velocity is cancelled instantly and
+-- the character is pulled back onto the last safe spot instead of flying
+-- away or falling into the void.
+local lastSafePosition = nil
+local lastFramePosition = nil
+local safePosAccumulator = 0
+local voidThreshold = -440
+do
+    local ok, destroyHeight = pcall(function()
+        return workspace.FallenPartsDestroyHeight
+    end)
+    if ok and typeof(destroyHeight) == "number" then
+        voidThreshold = destroyHeight + 80
+    end
+end
+
+connect(RunService.Heartbeat, function(deltaTime)
+    if not state.alive or not state.protection then return end
+
+    local character = player.Character
+    local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not rootPart or not humanoid or humanoid.Health <= 0 then return end
+
+    local farmingActively = state.autofarm and not state.farmPaused
+
+    -- ANTI FLING: the fling simply fails. Abnormal velocity is cancelled
+    -- and the character stays exactly where it was one frame ago, so the
+    -- farm keeps running as if nothing happened. Vertical speed is checked
+    -- separately so normal jumps and falls never trigger the protection.
+    local velocity = rootPart.AssemblyLinearVelocity
+    local horizontalSpeed = Vector3.new(velocity.X, 0, velocity.Z).Magnitude
+    local flingLimit = farmingActively and 300 or 120
+    if horizontalSpeed > flingLimit
+        or velocity.Y > 150
+        or velocity.Y < -260
+        or rootPart.AssemblyAngularVelocity.Magnitude > 60 then
+        rootPart.AssemblyLinearVelocity = Vector3.zero
+        rootPart.AssemblyAngularVelocity = Vector3.zero
+        if lastFramePosition then
+            rootPart.CFrame = rootPart.CFrame.Rotation + lastFramePosition
+        end
+    end
+
+    -- Legit game teleport (lobby -> map at round start, respawn): a huge
+    -- position jump WITHOUT abnormal velocity. Flings cannot do this - they
+    -- work through velocity and get caught above. Accept the teleport and
+    -- rebase all anchors so the protection never bounces the player back.
+    if lastFramePosition and (rootPart.Position - lastFramePosition).Magnitude > 120 then
+        lastFramePosition = rootPart.Position
+        lastSafePosition = nil
+        safePosAccumulator = 0
+    end
+
+    -- ANTI VOID: only below the absolute kill height of the world.
+    local inVoid = rootPart.Position.Y < voidThreshold
+    if inVoid and lastSafePosition and not farmingActively then
+        rootPart.AssemblyLinearVelocity = Vector3.zero
+        rootPart.AssemblyAngularVelocity = Vector3.zero
+        rootPart.CFrame = CFrame.new(lastSafePosition + Vector3.new(0, 3, 0))
+    end
+
+    -- Remember the last calm, grounded position as the rescue point.
+    safePosAccumulator += deltaTime
+    if safePosAccumulator >= 0.5 then
+        safePosAccumulator = 0
+        if not humanoid.PlatformStand
+            and humanoid.FloorMaterial ~= Enum.Material.Air
+            and rootPart.AssemblyLinearVelocity.Magnitude < 60 then
+            lastSafePosition = rootPart.Position
+        end
+    end
+
+    -- Frame-by-frame anchor for the silent fling rollback.
+    lastFramePosition = rootPart.Position
+end)
+
+-- ================= ANTI AFK =================
+-- Roblox kicks idle players after ~20 minutes. When the game marks the
+-- player as idle, a tiny virtual input resets the idle timer, so the farm
+-- can run for hours unattended.
+connect(player.Idled, function()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end)
+end)
+
+
+
+local screenGui = create("ScreenGui", {
+    Name = GUI_NAME,
+    DisplayOrder = 1000,
+    IgnoreGuiInset = true,
+    ResetOnSpawn = false,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, guiParent)
+
+connect(screenGui.AncestryChanged, function(_, parent)
+    if parent == nil then
+        cleanup()
+    end
+end)
+
+
+-- NIGHTFALL: single vertical stacked control surface.
+local holder=create("Frame",{Name="Holder",BackgroundTransparency=1,BorderSizePixel=0,
+    AnchorPoint=Vector2.new(0.5,0.5),Position=UDim2.fromScale(0.5,0.5),
+    Size=UDim2.fromOffset(WINDOW_WIDTH,WINDOW_HEIGHT)},screenGui)
+local responsiveScale=create("UIScale",{Scale=UI_SCALE},holder)
+local uiLayout={mainMoved=false,visibleHeight=WINDOW_HEIGHT}
+local function boundPosition(position)
+    local camera=workspace.CurrentCamera
+    if not camera then return position end
+    local viewport,scale=camera.ViewportSize,responsiveScale.Scale
+    local halfW,halfH=WINDOW_WIDTH*scale/2,WINDOW_HEIGHT*scale/2
+    local shown=(uiLayout.visibleHeight or WINDOW_HEIGHT)*scale
+    return UDim2.fromOffset(
+        math.clamp(position.X.Scale*viewport.X+position.X.Offset,halfW+8,math.max(halfW+8,viewport.X-halfW-8)),
+        math.clamp(position.Y.Scale*viewport.Y+position.Y.Offset,halfH+8,math.max(halfH+8,viewport.Y-shown+halfH-8)))
+end
+local function clampWindow() holder.Position=boundPosition(holder.Position) end
+local function refreshViewport()
+    local camera=workspace.CurrentCamera
+    if not camera then return end
+    local viewport=camera.ViewportSize
+    responsiveScale.Scale=math.max(0.05,math.min(UI_SCALE,(viewport.X-32)/WINDOW_WIDTH,(viewport.Y-32)/WINDOW_HEIGHT))
+    if not uiLayout.mainMoved then holder.Position=UDim2.fromScale(0.5,0.5) end
+    clampWindow()
+end
+local function bindCamera()
+    if cameraConnection then cameraConnection:Disconnect();cameraConnection=nil end
+    local camera=workspace.CurrentCamera
+    if camera then cameraConnection=camera:GetPropertyChangedSignal("ViewportSize"):Connect(refreshViewport) end
+    refreshViewport()
+end
+connect(workspace:GetPropertyChangedSignal("CurrentCamera"),bindCamera)
+bindCamera()
+
+local ui={blockInput=false}
+function ui:write(object,key,value) if object[key]~=value then object[key]=value end end
+function ui:box(parent,name,x,y,w,h,color,radius,z)
+    local box=create("Frame",{Name=name,BorderSizePixel=0,Active=false,BackgroundColor3=color,
+        Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),ZIndex=z or 12},parent)
+    addCorner(box,radius or 0)
+    return box
+end
+function ui:label(parent,name,text,x,y,w,h,size,color,bold)
+    return create("TextLabel",{Name=name,BackgroundTransparency=1,BorderSizePixel=0,
+        Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),Text=text,TextSize=size,
+        TextColor3=color,Font=bold and Enum.Font.GothamBold or Enum.Font.GothamMedium,
+        TextXAlignment=Enum.TextXAlignment.Left,TextTruncate=Enum.TextTruncate.AtEnd,ZIndex=15},parent)
+end
+function ui:line(parent,name,x1,y1,x2,y2,color,width,z)
+    local dx,dy=x2-x1,y2-y1
+    local line=self:box(parent,name,(x1+x2)/2,(y1+y2)/2,math.sqrt(dx*dx+dy*dy),width or 1,color,1,z)
+    line.AnchorPoint=Vector2.new(0.5,0.5);line.Rotation=math.deg(math.atan2(dy,dx))
+    return line
+end
+function ui:button(parent,name,text,x,y,w,h,color,textColor,size)
+    local button=create("TextButton",{Name=name,AutoButtonColor=false,BorderSizePixel=0,
+        Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(w,h),BackgroundColor3=color,
+        Text=text,TextSize=size or 14,TextColor3=textColor,Font=Enum.Font.GothamBold,ZIndex=20},parent)
+    addCorner(button,8)
+    return button
+end
+
+
+-- Static winter artwork. All shapes are native, non-interactive and pooled at startup.
+function ui:shade(object,colors,rotation)
+    object.BackgroundColor3=Color3.new(1,1,1)
+    local points={}
+    for i,item in ipairs(colors) do points[i]=ColorSequenceKeypoint.new(item[1],item[2]) end
+    return create("UIGradient",{Color=ColorSequence.new(points),Rotation=rotation or 0},object)
+end
+function ui:rimGradient(stroke)
+    stroke.Color=Color3.new(1,1,1)
+    return create("UIGradient",{Color=ColorSequence.new({
+        ColorSequenceKeypoint.new(0,Color3.fromRGB(130,110,255)),
+        ColorSequenceKeypoint.new(0.5,Color3.fromRGB(150,120,255)),
+        ColorSequenceKeypoint.new(1,Color3.fromRGB(115,85,235)),
+    }),Rotation=0},stroke)
+end
+function ui:snowman(parent)
+    local root=create("Frame",{Name="WinterSnowman",BackgroundTransparency=1,Active=false,
+        Position=UDim2.fromOffset(16,12),Size=UDim2.fromOffset(32,34),ZIndex=26},parent)
+    -- body and head
+    local body=self:box(root,"SnowmanBody",5,12,22,22,Color3.new(1,1,1),11,27)
+    self:shade(body,{{0,Theme.White},{1,Color3.fromRGB(176,208,240)}},90)
+    local head=self:box(root,"SnowmanHead",8,4,16,16,Color3.new(1,1,1),8,28)
+    self:shade(head,{{0,Theme.White},{1,Color3.fromRGB(190,218,245)}},90)
+    -- beanie
+    self:box(root,"SnowmanHat",10,1,12,5,Color3.fromRGB(214,72,92),2,29)
+    self:box(root,"SnowmanPompom",14,-1,4,4,Theme.White,2,30)
+    -- face
+    self:box(root,"LeftEye",12,9,2,2,Theme.NavySoft,1,29)
+    self:box(root,"RightEye",18,9,2,2,Theme.NavySoft,1,29)
+    self:box(root,"Carrot",15,12,6,2,Color3.fromRGB(255,150,50),1,29)
+    -- scarf and buttons
+    self:box(root,"SnowmanScarf",8,18,16,3,Color3.fromRGB(214,72,92),1,29)
+    self:box(root,"ButtonTop",15,23,3,3,Theme.NavySoft,1,29)
+    self:box(root,"ButtonBottom",15,28,3,3,Theme.NavySoft,1,29)
+    return root
+end
+function ui:snowflake(parent,name,x,y,size,alpha)
+    local flake=create("Frame",{Name=name,BackgroundTransparency=1,Active=false,
+        Position=UDim2.fromOffset(x,y),Size=UDim2.fromOffset(size,size),ZIndex=26},parent)
+    local c=size/2
+    for i=0,5 do
+        local a=math.rad(i*60)
+        local arm=self:line(flake,"FlakeArm",c,c,c+math.cos(a)*c*0.9,c+math.sin(a)*c*0.9,Theme.Aqua,1.2,26)
+        arm.BackgroundTransparency=alpha
+        local bx,by=c+math.cos(a)*c*0.55,c+math.sin(a)*c*0.55
+        for _,spread in ipairs({-0.6,0.6}) do
+            local b=a+spread
+            local branch=self:line(flake,"FlakeBranch",bx,by,bx+math.cos(b)*c*0.3,by+math.sin(b)*c*0.3,Theme.Aqua,1,26)
+            branch.BackgroundTransparency=math.min(1,alpha+0.1)
+        end
+    end
+    return flake
+end
+
+local shadow=ui:box(holder,"PanelShadow",0,5,WINDOW_WIDTH,WINDOW_HEIGHT,Color3.fromRGB(0,0,0),18,1)
+shadow.BackgroundTransparency=0.62
+ui.rim=ui:box(holder,"SoftRim",0,0,WINDOW_WIDTH,WINDOW_HEIGHT,Theme.Navy,18,2)
+ui.rim.BackgroundTransparency=1
+ui:rimGradient(addStroke(ui.rim,Theme.OrangeNeon,6,0.86))
+local window=ui:box(holder,"Window",0,0,WINDOW_WIDTH,WINDOW_HEIGHT,Theme.Navy,18,10)
+ui:shade(window,{{0,Color3.fromRGB(26,26,38)},{0.55,Theme.Navy},{1,Color3.fromRGB(18,18,26)}},35)
+window.ClipsDescendants=true
+do
+    local winStroke=addStroke(window,Theme.OrangeNeon,2.5,0.05)
+    ui:rimGradient(winStroke)
+end
+local header=create("Frame",{Name="Header",BackgroundTransparency=1,Active=true,
+    Size=UDim2.fromOffset(WINDOW_WIDTH,COLLAPSED_HEIGHT),ZIndex=25},window)
+ui:snowman(header)
+ui:snowflake(header,"HeaderFlake",206,6,28,0.35)
+ui:snowflake(header,"HeaderFlakeSmall",192,22,14,0.50)
+ui:label(header,"Brand","MM2",52,12,48,22,19,Theme.White,true)
+do
+    local title=ui:label(header,"Edition","PIZDA",98,8,140,26,22,Theme.OrangeNeon,true)
+    title.Font=Enum.Font.FredokaOne
+    title.TextStrokeColor3=Theme.NavySoft
+    title.TextStrokeTransparency=0.65
+end
+ui:label(header,"Subtitle","сделано на пизде бабки",52,35,230,16,12,Theme.Muted,false)
+local minimizeButton=ui:button(header,"Minimize","-",WINDOW_WIDTH-88,15,28,28,Theme.Card,Theme.Muted,17)
+local closeButton=ui:button(header,"Close","x",WINDOW_WIDTH-52,15,28,28,Theme.Card,Theme.Muted,14)
+for _,button in ipairs({minimizeButton,closeButton}) do
+    connect(button.MouseEnter,function() smoothTween(button,0.12,{BackgroundColor3=Theme.CardHover,TextColor3=Theme.White}) end)
+    connect(button.MouseLeave,function() smoothTween(button,0.12,{BackgroundColor3=Theme.Card,TextColor3=Theme.Muted}) end)
+end
+ui:box(header,"HeaderRule",18,57,WINDOW_WIDTH-36,1,Theme.Line,0,26)
+local content=create("Frame",{Name="Content",BackgroundTransparency=1,BorderSizePixel=0,
+    Position=UDim2.fromOffset(0,COLLAPSED_HEIGHT),Size=UDim2.fromOffset(WINDOW_WIDTH,WINDOW_HEIGHT-COLLAPSED_HEIGHT-8),
+    ClipsDescendants=true,ZIndex=12},window)
+-- Single-column stacked backplates matching the reference layout.
+do
+    local farm=ui:box(content,"FarmThemePlate",16,10,308,62,Theme.Card,10,12)
+    ui:shade(farm,{{0,Color3.fromRGB(36,36,50)},{1,Color3.fromRGB(27,27,38)}},20)
+    addStroke(farm,Theme.Line,1,0.25)
+    local options=ui:box(content,"OptionsThemePlate",16,132,308,114,Theme.Card,10,12)
+    ui:shade(options,{{0,Color3.fromRGB(36,36,50)},{1,Color3.fromRGB(27,27,38)}},20)
+    addStroke(options,Theme.Line,1,0.25)
+    local speed=ui:box(content,"SpeedThemePlate",16,254,308,84,Theme.Card,10,12)
+    ui:shade(speed,{{0,Color3.fromRGB(36,36,50)},{1,Color3.fromRGB(27,27,38)}},0)
+    addStroke(speed,Theme.Line,1,0.25)
+end
+ui:label(content,"FarmHeading","AUTO FARM",28,18,216,16,11,Theme.Muted,true)
+ui.farmDot=ui:box(content,"FarmStateDot",28,46,6,6,Theme.Muted,3,15)
+ui.farmStatus=ui:label(content,"FarmState","READY",42,38,202,20,14,Theme.Muted,false)
+ui:label(content,"SpeedHeading","TRAVEL SPEED",28,262,140,18,11,Theme.Muted,true)
+
+-- The existing gameplay setters are bound to a start/stop button and two checkboxes stacked vertically.
+local function makeToggleCard(_,title,subtitle,colorA,colorB,callback)
+    local value=false
+    local button,box,checkA,checkB,description
+    if title=="Auto Farm" then
+        local halo=ui:box(content,"ActionHalo",26,76,288,42,Theme.OrangeNeon,8,19)
+        halo.BackgroundTransparency=1
+        addStroke(halo,Theme.OrangeNeon,4,0.90)
+        button=ui:button(content,"FarmAction","START FARM",26,76,288,42,Theme.OrangeSoft,Theme.White,15)
+        addStroke(button,Theme.OrangeBright,1,0.45)
+        local shine=ui:box(button,"ActionHighlight",8,2,272,1,Theme.OrangeBright,1,21)
+        shine.BackgroundTransparency=0.70
+        ui.startButton=button
+        ui.playA=ui:line(button,"PlayLeft",26,14,26,28,Theme.White,2,21)
+        ui.playB=ui:line(button,"PlayTop",26,14,36,21,Theme.White,2,21)
+        ui.playC=ui:line(button,"PlayBottom",36,21,26,28,Theme.White,2,21)
+        ui.playA.Visible=false
+        ui.playB.Visible=false
+        ui.playC.Visible=false
+
+        -- Snowflake coin icon shown on both START FARM and STOP FARM states
+        ui.stopIcon=create("Frame",{Name="SnowflakeCoin",BackgroundTransparency=1,BorderSizePixel=0,
+            Position=UDim2.fromOffset(16,8),Size=UDim2.fromOffset(26,26),ZIndex=21},button)
+        local coinOuter=ui:box(ui.stopIcon,"CoinOuter",1,1,24,24,Color3.fromRGB(125,190,245),7,21)
+        ui:shade(coinOuter,{{0,Color3.fromRGB(165,220,255)},{0.5,Color3.fromRGB(115,185,240)},{1,Color3.fromRGB(70,145,210)}},90)
+        addStroke(coinOuter,Color3.fromRGB(45,105,170),1.5,0)
+        local coinInner=ui:box(ui.stopIcon,"CoinInner",4,4,18,18,Color3.fromRGB(85,155,220),5,22)
+        ui:shade(coinInner,{{0,Color3.fromRGB(65,130,195)},{1,Color3.fromRGB(110,180,238)}},90)
+        addStroke(coinInner,Color3.fromRGB(45,105,170),1,0.1)
+        local flakeCenter=13
+        local armLen=6.5
+        local branchLen=3.0
+        for i=0,5 do
+            local a=math.rad(i*60+90)
+            local ex,ey=flakeCenter+math.cos(a)*armLen,flakeCenter+math.sin(a)*armLen
+            local arm=ui:line(ui.stopIcon,"SnowArm",flakeCenter,flakeCenter,ex,ey,Theme.White,1.7,23)
+            arm.BackgroundTransparency=0
+            local bx,by=flakeCenter+math.cos(a)*4.2,flakeCenter+math.sin(a)*4.2
+            for _,spread in ipairs({-0.9,0.9}) do
+                local b=a+spread
+                local br=ui:line(ui.stopIcon,"SnowBranch",bx,by,bx+math.cos(b)*branchLen,by+math.sin(b)*branchLen,Theme.White,1.5,23)
+                br.BackgroundTransparency=0
+            end
+        end
+        ui:box(ui.stopIcon,"SnowCenter",flakeCenter-1.5,flakeCenter-1.5,3,3,Theme.White,2,24)
+        ui.stopIcon.Visible=true
+    else
+        local y=(title=="Auto Respawn") and 140 or 194
+        local row=create("Frame",{Name=title,BackgroundTransparency=0,BorderSizePixel=0,BackgroundColor3=Theme.NavySoft,
+            Position=UDim2.fromOffset(26,y),Size=UDim2.fromOffset(288,48),ZIndex=15},content)
+        addCorner(row,8)
+        addStroke(row,Theme.Line,1,0.35)
+        box=ui:box(row,"CheckBox",12,14,20,20,Theme.Card,5,16)
+        addStroke(box,Theme.Dim,1,0.35)
+        checkA=ui:line(box,"CheckShort",4,10,8,14,Theme.White,2,18)
+        checkB=ui:line(box,"CheckLong",8,14,15,6,Theme.White,2,18)
+        checkA.Visible,checkB.Visible=false,false
+        ui:label(row,"Caption",title,42,5,230,20,15,Theme.White,true)
+        description=ui:label(row,"Description",title=="Auto Respawn" and "Reset on full bag" or "Character protection",
+            42,24,230,14,11,Theme.Dim,false)
+        button=create("TextButton",{Name="CheckboxHitbox",AutoButtonColor=false,BackgroundTransparency=1,
+            Size=UDim2.fromScale(1,1),Text="",ZIndex=22},row)
+    end
+    local function setValue(nextValue)
+        if not state.alive or state.closing then return end
+        value=nextValue==true
+        if title=="Auto Farm" then
+            ui:write(button,"Text",value and "STOP FARM" or "START FARM")
+            smoothTween(button,0.16,{BackgroundColor3=value and Theme.OrangeNeon or Theme.OrangeSoft})
+            ui.playA.Visible,ui.playB.Visible,ui.playC.Visible=false,false,false
+            ui.stopIcon.Visible=true
+        else
+            smoothTween(box,0.14,{BackgroundColor3=value and Theme.OrangeNeon or Theme.Card})
+            checkA.Visible,checkB.Visible=value,value
+            ui:write(description,"TextColor3",value and Theme.Muted or Theme.Dim)
+        end
+        callback(value)
+        if ui.syncStatus then ui:syncStatus() end
+    end
+    connect(button.Activated,function()
+        if state.closing or state.minimized or ui.blockInput then return end
+        setValue(not value)
+    end)
+    connect(button.MouseEnter,function()
+        if title=="Auto Farm" then
+            smoothTween(button,0.12,{BackgroundColor3=Theme.OrangeBright})
+        else smoothTween(box:FindFirstChildOfClass("UIStroke"),0.12,{Transparency=0,Color=Theme.White}) end
+    end)
+    connect(button.MouseLeave,function()
+        if title=="Auto Farm" then smoothTween(button,0.12,{BackgroundColor3=value and Theme.OrangeNeon or Theme.OrangeSoft})
+        else smoothTween(box:FindFirstChildOfClass("UIStroke"),0.12,{Transparency=0.35,Color=Theme.Dim}) end
+    end)
+    return setValue
+end
+
+local setAutofarmEnabled = makeToggleCard(
+    58,
+    "Auto Farm",
+    "",
+    Theme.Cyan,
+    Theme.Coral,
+    function(enabled)
+        state.autofarm = enabled
+        if not enabled then
+            currentTarget = nil
+            restoreCharacter()
+        end
+    end
+)
+
+local bagKillTriggered = false
+local bagStartFarmed = state.farmed
+local bagCheckEnabledAt = 0
+local bagFullConfirmations = 0
+
+-- ================= INTERFACE BAG SCANNER =================
+-- Reads the coin amount straight from the game's own interface, so the
+-- bag counter always matches what the player actually sees on screen.
+
+local trackedBagLabel = nil
+local lastBagScan = 0
+
+local function labelContext(object)
+    local parts = { object.Name }
+    local ancestor = object.Parent
+    for _ = 1, 6 do
+        if not ancestor then break end
+        table.insert(parts, ancestor.Name)
+        ancestor = ancestor.Parent
+    end
+    return string.lower(table.concat(parts, " "))
+end
+
+local function isBagVisible(object)
+    local ancestor = object
+    while ancestor and ancestor ~= guiParent do
+        -- Script children are UI templates, not the active bag on screen.
+        if ancestor:IsA("LuaSourceContainer") then return false end
+        if ancestor:IsA("GuiObject") and not ancestor.Visible then return false end
+        if ancestor:IsA("ScreenGui") and not ancestor.Enabled then return false end
+        ancestor = ancestor.Parent
+    end
+    return ancestor == guiParent
+end
+
+local function parseBagText(object)
+    if object:IsDescendantOf(screenGui) or not isBagVisible(object) then return nil end
+    if not (object:IsA("TextLabel") or object:IsA("TextButton")) then
+        return nil
+    end
+
+    local text = object.Text or ""
+    -- Rich text markup and thousands separators must not break the parse.
+    text = string.gsub(text, "<[^<>]->", "")
+    text = string.gsub(text, ",", "")
+    local currentText, capacityText = string.match(text, "^%s*(%d+)%s*/%s*(%d+)%s*$")
+    if currentText then
+        return tonumber(currentText), tonumber(capacityText)
+    end
+
+    local plain = string.match(text, "^%s*(%d+)%s*$")
+    if plain then
+        return tonumber(plain), nil
+    end
+
+    return nil
+end
+
+-- Exact counter location, confirmed by scanning the real MM2 interface:
+-- MainGUI.Game.CoinBags.Container.<Coin/Candy/BeachBall/Egg/SnowToken>
+--     .CurrencyFrame.Icon.Coins
+local trackedBagContainer = nil
+local lastDeepContainerScan = 0
+
+local function findCoinBagContainer(playerGui)
+    -- Reuse the container while it is still alive.
+    if trackedBagContainer and trackedBagContainer.Parent then
+        return trackedBagContainer
+    end
+    trackedBagContainer = nil
+
+    -- Exact, confirmed path first.
+    local mainGui = playerGui:FindFirstChild("MainGUI")
+    local gameFrame = mainGui and mainGui:FindFirstChild("Game")
+    local coinBags = gameFrame and gameFrame:FindFirstChild("CoinBags")
+    local container = coinBags and coinBags:FindFirstChild("Container")
+    if container then
+        trackedBagContainer = container
+        return container
+    end
+
+    -- The game moved/renamed its GUI: look for CoinBags anywhere (throttled).
+    if os.clock() - lastDeepContainerScan < 1.5 then
+        return nil
+    end
+    lastDeepContainerScan = os.clock()
+    for _, object in ipairs(playerGui:GetDescendants()) do
+        if object.Name == "CoinBags" then
+            local found = object:FindFirstChild("Container") or object
+            trackedBagContainer = found
+            return found
+        end
+    end
+    return nil
+end
+
+local function findCoinBagLabel(playerGui)
+    local container = findCoinBagContainer(playerGui)
+    if not container then return nil end
+
+    local fallbackLabel = nil
+    for _, bag in ipairs(container:GetChildren()) do
+        if bag:IsA("GuiObject") then
+            local currencyFrame = bag:FindFirstChild("CurrencyFrame")
+            local icon = currencyFrame and currencyFrame:FindFirstChild("Icon")
+            local label = icon and icon:FindFirstChild("Coins")
+            if not label then
+                -- Layout inside the bag changed: search the whole bag.
+                label = bag:FindFirstChild("Coins", true)
+            end
+            if label and label:IsA("TextLabel") then
+                -- Event bags (Candy, BeachBall, ...) are hidden outside
+                -- their events, so prefer the bag that is shown right now.
+                if isBagVisible(label) and parseBagText(label)~=nil then
+                    return label
+                end
+                if bag.Name == "Coin" or not fallbackLabel then
+                    fallbackLabel = label
+                end
+            end
+        end
+    end
+    return nil -- hidden currency panels must never supply an old full-bag value
+end
+
+local function bagShowsFull(label)
+    local icon = label and label.Parent
+    local currencyFrame = icon and icon.Parent
+    local bag = currencyFrame and currencyFrame.Parent
+    local fullLabel = bag and bag:FindFirstChild("Full")
+    if fullLabel and fullLabel:IsA("TextLabel") then
+        return isBagVisible(fullLabel)
+    end
+    return false
+end
+
+local announcedBagPath = nil
+local function announceBagLabel(label)
+    local path = label:GetFullName()
+    if path ~= announcedBagPath then
+        announcedBagPath = path
+        print("[MM2 AUTOFARM] coin counter found:", path)
+    end
+end
+
+local function scanBagFromInterface()
+    -- Reuse the label found earlier while it is still on screen.
+    if trackedBagLabel and trackedBagLabel.Parent then
+        local current, capacity = parseBagText(trackedBagLabel)
+        if current then
+            return current, capacity
+        end
+    end
+    trackedBagLabel = nil
+
+    local playerGui = player:FindFirstChild("PlayerGui")
+    if not playerGui then return nil end
+
+    -- The exact counter path goes first: it is instant and precise.
+    local exactLabel = findCoinBagLabel(playerGui)
+    if exactLabel then
+        local current, capacity = parseBagText(exactLabel)
+        if current then
+            trackedBagLabel = exactLabel
+            announceBagLabel(exactLabel)
+            return current, capacity
+        end
+    end
+
+    -- Generic interface scans (fallback) are throttled to stay lightweight.
+    if os.clock() - lastBagScan < 1.5 then
+        return nil
+    end
+    lastBagScan = os.clock()
+
+    local bestLabel, bestCurrent, bestCapacity, bestScore = nil, nil, nil, 0
+    for _, object in ipairs(playerGui:GetDescendants()) do
+        local current, capacity = parseBagText(object)
+        if current and object.Visible then
+            local context = labelContext(object)
+            local score = 0
+            if string.find(context, "coin", 1, true) then score += 4 end
+            if string.find(context, "bag", 1, true) then score += 3 end
+            if string.find(context, "candy", 1, true) then score += 2 end
+            if string.find(context, "currency", 1, true) then score += 1 end
+            if object.Name == "Coins" then score += 4 end
+            if capacity == BAG_LIMIT_DEFAULT or capacity == BAG_LIMIT_ELITE then
+                score += 5
+            end
+
+            -- Plain numbers only count inside coin/bag related frames,
+            -- otherwise timers and other counters would match too.
+            if (capacity or score >= 3) and score > bestScore then
+                bestLabel = object
+                bestCurrent = current
+                bestCapacity = capacity
+                bestScore = score
+            end
+        end
+    end
+
+    if bestLabel then
+        trackedBagLabel = bestLabel
+        announceBagLabel(bestLabel)
+        return bestCurrent, bestCapacity
+    end
+
+    return nil
+end
+
+local lastSeenBagCount = nil
+local lastSeenBagLabel = nil
+
+local function updateBagFromInterface()
+    local current, capacity = scanBagFromInterface()
+    if current then
+        -- Changing from Coin to Candy is a new counter, not a session gain.
+        if lastSeenBagLabel~=trackedBagLabel then lastSeenBagCount=nil end
+        lastSeenBagLabel=trackedBagLabel
+        -- FARMED stat comes straight from the game's own bag counter: every
+        -- increase of the interface number is added to the session total.
+        if lastSeenBagCount ~= nil and current > lastSeenBagCount then
+            state.farmed += current - lastSeenBagCount
+        end
+        lastSeenBagCount = current
+        state.bagFound = true
+        state.bagCount = current
+        if capacity == BAG_LIMIT_DEFAULT or capacity == BAG_LIMIT_ELITE then
+            state.bagLimit = capacity
+        end
+        -- The game shows "Full!" on the bag when it is packed - trust it.
+        if bagShowsFull(trackedBagLabel) then
+            state.bagCount = math.max(state.bagCount, state.bagLimit)
+        end
+    else
+        -- Unknown is not a full bag. Keep totals, never fabricate current capacity.
+        state.bagFound = false
+        state.bagCount = 0
+    end
+end
+
+-- ELITE check: gamepass owners farm 10 more coins per round (50 total).
+task.spawn(function()
+    local ok, ownsElite = pcall(function()
+        return MarketplaceService:UserOwnsGamePassAsync(player.UserId, ELITE_GAMEPASS_ID)
+    end)
+    if ok and ownsElite and state.bagLimit < BAG_LIMIT_ELITE then
+        state.bagLimit = BAG_LIMIT_ELITE
+    end
+end)
+
+local function stopAutofarmOnDeath(character)
+    if not state.alive then return end
+    if characterDeathConnection then characterDeathConnection:Disconnect(); characterDeathConnection = nil end
+    currentTarget = nil
+    trackedBagLabel, lastSeenBagCount = nil, nil
+    state.bagCount, state.bagFound = 0, false
+    lastSafePosition, lastFramePosition, safePosAccumulator = nil, nil, 0
+    bagKillTriggered = false
+    bagStartFarmed = state.farmed
+    if state.autofarm then
+        state.farmPaused = true
+        state.pauseReason = "RESPAWN"
+    end
+    local humanoid = character:FindFirstChildOfClass("Humanoid") or character:WaitForChild("Humanoid", 8)
+    if not humanoid or not state.alive or player.Character ~= character then return end
+
+    characterDeathConnection = humanoid.Died:Connect(function()
+        currentTarget = nil
+        state.farmPaused = state.autofarm
+        state.pauseReason = state.autofarm and "RESPAWN" or ""
+        restoreCharacter()
+    end)
+end
+
+if player.Character then
+    task.defer(stopAutofarmOnDeath, player.Character)
+end
+connect(player.CharacterAdded, stopAutofarmOnDeath)
+
+local setDieOnFullBagEnabled = makeToggleCard(
+    116,
+    "Auto Respawn",
+    "",
+    Theme.Coral,
+    Theme.Gold,
+    function(enabled)
+        state.dieOnFullBag = enabled
+        bagKillTriggered = false
+        bagFullConfirmations = 0
+        if enabled then
+            -- Start a fresh fallback counter and allow the game's GUI to
+            -- finish updating before any full-bag decision is made.
+            bagStartFarmed = state.farmed
+            bagCheckEnabledAt = os.clock()
+        end
+    end
+)
+
+local function killCharacterWhenBagIsFull()
+    if bagKillTriggered or not state.dieOnFullBag or not state.bagFound then
+        return
+    end
+
+    -- Reset when the interface bag counter reaches the limit (40, or 50 with ELITE).
+    if state.bagCount < state.bagLimit then
+        return
+    end
+
+    bagKillTriggered = true
+    currentTarget = nil
+    state.farmPaused = state.autofarm
+    state.pauseReason = state.autofarm and "RESET" or ""
+    restoreCharacter()
+
+    -- Keep AUTOFARM and AUTO RESET enabled through the respawn.
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if humanoid and humanoid.Health > 0 then
+        humanoid.Health = 0
+        humanoid:ChangeState(Enum.HumanoidStateType.Dead)
+        task.delay(0.05, function()
+            if character and character.Parent then
+                character:BreakJoints()
+            end
+        end)
+    end
+end
+
+-- Speed controls stacked inside the bottom card.
+local speedPill=ui:box(content,"SpeedValuePill",250,260,42,26,Theme.NavySoft,7,15)
+local speedOutline=addStroke(speedPill,Theme.Aqua,1,0.55)
+local speedLabel=ui:label(speedPill,"SpeedValue",tostring(state.farmSpeed),0,0,42,26,16,Theme.White,true)
+speedLabel.TextXAlignment=Enum.TextXAlignment.Center
+local speedMinus=ui:button(content,"SpeedMinus","-",220,260,26,26,Theme.NavySoft,Theme.Muted,18)
+local speedPlus=ui:button(content,"SpeedPlus","+",296,260,26,26,Theme.NavySoft,Theme.Muted,18)
+local slider=ui:box(content,"SpeedSlider",28,304,284,4,Theme.Line,2,15)
+local initialProgress=(state.farmSpeed-20)/10
+local sliderFill=ui:box(slider,"SpeedFill",0,0,0,4,Theme.OrangeNeon,2,16)
+sliderFill.Size=UDim2.fromScale(initialProgress,1)
+ui:shade(sliderFill,{{0,Theme.OrangeSoft},{1,Theme.OrangeBright}},0)
+local sliderKnob=ui:box(slider,"SpeedKnob",0,0,14,14,Theme.White,7,18)
+-- Relative radius keeps the thumb circular at both 14px and 20px.
+sliderKnob:FindFirstChildOfClass("UICorner").CornerRadius=UDim.new(0.5,0)
+addStroke(sliderKnob,Theme.OrangeNeon,2,0.2)
+sliderKnob.AnchorPoint=Vector2.new(0.5,0.5)
+sliderKnob.Position=UDim2.new(initialProgress,0,0.5,0)
+ui:label(content,"SpeedMinimum","20",28,314,36,12,10,Theme.Dim,false)
+ui:label(content,"SpeedMaximum","30",276,314,36,12,10,Theme.Dim,false).TextXAlignment=Enum.TextXAlignment.Right
+local sliderHitbox=create("TextButton",{Name="SliderHitbox",AutoButtonColor=false,BackgroundTransparency=1,
+    Position=UDim2.fromOffset(-6,-13),Size=UDim2.new(1,12,1,26),Text="",ZIndex=20},slider)
+
+local sliderDragging = false
+local sliderInput
+local displayedProgress = initialProgress
+local targetProgress = initialProgress
+
+local function setSpeedTarget(screenX)
+    if not state.alive or state.closing or state.minimized then return end
+    local width = slider.AbsoluteSize.X
+    if width <= 0 then return end
+    local progress=math.clamp((screenX-slider.AbsolutePosition.X)/width,0,1)
+    state.farmSpeed=math.floor(20+progress*10+0.5)
+    targetProgress=(state.farmSpeed-20)/10
+    ui:write(speedLabel,"Text",tostring(state.farmSpeed))
+end
+
+connect(sliderHitbox.InputBegan, function(input)
+    if state.closing or state.minimized or ui.blockInput then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        sliderDragging = true
+        sliderInput = input
+        setSpeedTarget(input.Position.X)
+        smoothTween(sliderKnob, 0.22, { Size = UDim2.fromOffset(20, 20) }, Enum.EasingStyle.Back)
+    end
+end)
+
+connect(UserInputService.InputChanged, function(input)
+    if not sliderDragging then return end
+    local mouse = input.UserInputType == Enum.UserInputType.MouseMovement
+    local touch = sliderInput and sliderInput.UserInputType == Enum.UserInputType.Touch and input == sliderInput
+    if mouse or touch then
+        setSpeedTarget(input.Position.X)
+    end
+end)
+
+connect(UserInputService.InputEnded, function(input)
+    if not sliderDragging then return end
+    local mouseReleased = sliderInput and sliderInput.UserInputType == Enum.UserInputType.MouseButton1
+        and input.UserInputType == Enum.UserInputType.MouseButton1
+    if input == sliderInput or mouseReleased then
+        sliderDragging = false
+        sliderInput = nil
+        smoothTween(sliderKnob, 0.3, { Size = UDim2.fromOffset(14, 14) }, Enum.EasingStyle.Back)
+    end
+end)
+
+connect(sliderHitbox.MouseEnter,function()
+    smoothTween(speedOutline,0.2,{Transparency=0.25,Color=Theme.OrangeNeon})
+end)
+connect(sliderHitbox.MouseLeave,function()
+    smoothTween(speedOutline,0.2,{Transparency=0.55,Color=Theme.Aqua})
+end)
+
+-- Step buttons use exactly the same clamped 20..30 mapping as the slider.
+for _,entry in ipairs({{speedMinus,-1},{speedPlus,1}}) do
+    local button,step=entry[1],entry[2]
+    connect(button.Activated,function()
+        if state.closing or state.minimized or ui.blockInput then return end
+        local value=math.clamp(state.farmSpeed+step,20,30)
+        setSpeedTarget(slider.AbsolutePosition.X+slider.AbsoluteSize.X*(value-20)/10)
+    end)
+    connect(button.MouseEnter,function() smoothTween(button,0.12,{BackgroundColor3=Theme.CardHover,TextColor3=Theme.White}) end)
+    connect(button.MouseLeave,function() smoothTween(button,0.12,{BackgroundColor3=Theme.NavySoft,TextColor3=Theme.Muted}) end)
+end
+
+local setProtectionEnabled = makeToggleCard(
+    258,
+    "Anti Fling / Void",
+    "",
+    Theme.Aqua,
+    Theme.Blue,
+    function(enabled)
+        state.protection = enabled
+    end
+)
+
+-- Single-window motion. No hidden/detached summary panel or decorative frame loop.
+local foldMotion={value=0,from=0,target=0,elapsed=0,running=false}
+local dragTarget=nil
+local dragging=false
+local dragInput,dragStart,holderStart
+local function applyFoldVisuals(progress)
+    local height=WINDOW_HEIGHT+(COLLAPSED_HEIGHT-WINDOW_HEIGHT)*math.clamp(progress,0,1)
+    window.Size=UDim2.fromOffset(WINDOW_WIDTH,height)
+    shadow.Size=window.Size
+    ui.rim.Size=window.Size
+    content.Size=UDim2.fromOffset(WINDOW_WIDTH,math.max(0,height-COLLAPSED_HEIGHT-8))
+    content.Visible=progress<1
+    uiLayout.visibleHeight=height
+    ui.blockInput=foldMotion.running
+    clampWindow()
+end
+local function updateFold(dt)
+    if not foldMotion.running then return end
+    foldMotion.elapsed=math.min(MOTION_SETTINGS.FoldDuration,foldMotion.elapsed+dt)
+    local t=foldMotion.elapsed/MOTION_SETTINGS.FoldDuration
+    foldMotion.value=foldMotion.from+(foldMotion.target-foldMotion.from)*(1-math.cos(t*math.pi))/2
+    if t>=1 then foldMotion.value,foldMotion.running=foldMotion.target,false end
+    applyFoldVisuals(foldMotion.value)
+end
+local function updateDrag(dt)
+    if not dragTarget then return end
+    dragTarget=boundPosition(dragTarget)
+    local camera=workspace.CurrentCamera
+    if not camera then return end
+    local p,v=holder.Position,camera.ViewportSize
+    local x,y=p.X.Scale*v.X+p.X.Offset,p.Y.Scale*v.Y+p.Y.Offset
+    local dx,dy=dragTarget.X.Offset-x,dragTarget.Y.Offset-y
+    if math.abs(dx)+math.abs(dy)<0.2 then holder.Position=dragTarget;dragTarget=nil
+    else
+        local a=1-math.exp(-MOTION_SETTINGS.DragResponse*dt)
+        holder.Position=UDim2.fromOffset(x+dx*a,y+dy*a)
+    end
+end
+local function pointInside(object,p)
+    local a,s=object.AbsolutePosition,object.AbsoluteSize
+    return p.X>=a.X and p.X<=a.X+s.X and p.Y>=a.Y and p.Y<=a.Y+s.Y
+end
+connect(header.InputBegan,function(input)
+    if state.closing or (input.UserInputType~=Enum.UserInputType.MouseButton1 and input.UserInputType~=Enum.UserInputType.Touch) then return end
+    if pointInside(minimizeButton,input.Position) or pointInside(closeButton,input.Position) then return end
+    uiLayout.mainMoved=true
+    dragging,dragInput,dragStart,holderStart=true,input,input.Position,holder.Position
+    dragTarget=nil
+end)
+connect(UserInputService.InputChanged,function(input)
+    if not dragging or not dragInput then return end
+    local mouse=input.UserInputType==Enum.UserInputType.MouseMovement
+    local touch=dragInput.UserInputType==Enum.UserInputType.Touch and input==dragInput
+    if mouse or touch then
+        local delta=input.Position-dragStart
+        dragTarget=boundPosition(UDim2.new(holderStart.X.Scale,holderStart.X.Offset+delta.X,holderStart.Y.Scale,holderStart.Y.Offset+delta.Y))
+    end
+end)
+connect(UserInputService.InputEnded,function(input)
+    if not dragInput then return end
+    if input==dragInput or (dragInput.UserInputType==Enum.UserInputType.MouseButton1 and input.UserInputType==Enum.UserInputType.MouseButton1) then
+        dragging,dragInput=false,nil
+    end
+end)
+local function releaseInput()
+    dragging,dragInput,dragTarget=false,nil,nil
+    sliderDragging,sliderInput=false,nil
+    smoothTween(sliderKnob,0.12,{Size=UDim2.fromOffset(14,14)})
+end
+connect(UserInputService.WindowFocusReleased,releaseInput)
+local function setMinimized(value)
+    if state.closing or state.minimized==value then return end
+    state.minimized=value
+    sliderDragging,sliderInput=false,nil
+    smoothTween(sliderKnob,0.12,{Size=UDim2.fromOffset(14,14)})
+    minimizeButton.Text=value and "+" or "-"
+    foldMotion.from,foldMotion.target=foldMotion.value,value and 1 or 0
+    foldMotion.elapsed,foldMotion.running=0,true
+    ui.blockInput=true
+end
+connect(minimizeButton.Activated,function() setMinimized(not state.minimized) end)
+connect(closeButton.Activated,function()
+    if state.closing then return end
+    state.closing=true;state.autofarm=false
+    releaseInput();restoreCharacter()
+    foldMotion.from,foldMotion.target=foldMotion.value,1
+    foldMotion.elapsed,foldMotion.running=0,true
+    task.delay(MOTION_SETTINGS.FoldDuration+0.02,function()
+        cleanup()
+        if screenGui.Parent then screenGui:Destroy() end
+    end)
+end)
+function ui:syncStatus()
+    local text,color="READY",Theme.Muted
+    if state.autofarm then
+        text=state.farmPaused and state.pauseReason or "FARMING"
+        if text=="" then text="WAITING" end
+        color=state.farmPaused and Theme.Gold or Theme.Green
+    end
+    self:write(self.farmStatus,"Text",text)
+    self:write(self.farmStatus,"TextColor3",color)
+    self:write(self.farmDot,"BackgroundColor3",color)
+end
+local bagAccumulator=0
+connect(RunService.Heartbeat,function(dt)
+    if not state.alive or state.closing then return end
+    bagAccumulator+=dt
+    if bagAccumulator>=0.2 then
+        bagAccumulator%=0.2
+        -- Internal bag state is still required by Auto Respawn. Nothing is displayed.
+        updateBagFromInterface()
+        killCharacterWhenBagIsFull()
+        ui:syncStatus()
+    end
+end)
+connect(RunService.RenderStepped,function(dt)
+    if not state.alive then return end
+    if foldMotion.running then updateFold(dt) end
+    if dragTarget then updateDrag(dt) end
+    if math.abs(targetProgress-displayedProgress)>0.0005 then
+        displayedProgress+=(targetProgress-displayedProgress)*(1-math.exp(-32*dt))
+        if math.abs(targetProgress-displayedProgress)<=0.0005 then displayedProgress=targetProgress end
+        sliderFill.Size=UDim2.fromScale(displayedProgress,1)
+        sliderKnob.Position=UDim2.new(displayedProgress,0,0.5,0)
+    end
+end)
+foldMotion.value,foldMotion.from,foldMotion.target=1,1,0
+foldMotion.elapsed,foldMotion.running=0,true
+applyFoldVisuals(1)
+ui:syncStatus()
+refreshViewport()
